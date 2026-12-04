@@ -1,0 +1,17 @@
+{
+  "title": "How bees make honey",
+  "style": "macro nature documentary, golden light, shallow depth of field",
+  "voice": "fable",
+  "music": "light acoustic guitar and soft marimba, curious and warm",
+  "aspect": "16:9",
+  "scenes": [
+    {"visual": "A honeybee lands on a yellow flower in a sunny meadow, wings fluttering",
+     "narration": "It starts with a single bee and a single flower."},
+    {"visual": "Close-up of a bee's tongue sipping nectar from a blossom",
+     "narration": "She sips nectar and stores it in a special honey stomach."},
+    {"visual": "Bees fanning their wings over golden honeycomb cells inside a hive",
+     "narration": "Back home, workers fan the nectar until it thickens into honey."},
+    {"visual": "A wooden spoon lifting golden honey dripping from a jar in morning light",
+     "narration": "And that is how a little bee makes something sweet."}
+  ]
+}

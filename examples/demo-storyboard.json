@@ -1,0 +1,17 @@
+{
+  "title": "Mini test: the honey bee",
+  "style": "macro nature documentary, golden light, shallow depth of field",
+  "voice": "fable",
+  "aspect": "16:9",
+  "scenes": [
+    {
+      "visual": "A honeybee lands on a yellow flower in a sunny meadow, wings fluttering",
+      "narration": "It starts with a single bee and a single flower."
+    },
+    {
+      "visual": "Bees fanning their wings over golden honeycomb cells inside a hive",
+      "narration": "Back home, the nectar slowly thickens into honey."
+    }
+  ],
+  "music": "light acoustic guitar and soft marimba, curious and warm, instrumental"
+}
