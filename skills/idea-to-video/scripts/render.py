@@ -1,79 +1,92 @@
 #!/usr/bin/env python3
 """Render a storyboard into a short narrated video with Pollinations models.
 
-Pipeline: one silent video clip per scene (text-to-video), one narration clip per
-scene (text-to-speech), optional background music, then ffmpeg stitches
-everything into a single MP4 (plus an .srt subtitle file).
+Two modes:
+  slideshow (default)  one AI image per scene with a slow cinematic zoom.
+                       Uses only models available to free users.
+  video                one 5-second AI video clip per scene (paid balance only).
+Both add text-to-speech narration (free) and write an .srt subtitle file.
+Background music is opt-in with --music (music models need paid balance).
 
-Only the Python standard library and ffmpeg/ffprobe are required.
-The API key is read from the POLLINATIONS_API_KEY environment variable.
+Generation goes through the Pollinations CLI (`polli`), so users sign in once with
+`polli auth login`; nobody pastes a secret key. Needs: python3, ffmpeg, node (for polli).
 
     python3 render.py storyboard.json -o video.mp4 --dry-run   # show plan + cost
-    python3 render.py storyboard.json -o video.mp4 --yes       # spend and render
+    python3 render.py storyboard.json -o video.mp4 --yes       # generate
 """
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-BASE = "https://gen.pollinations.ai"
-DEFAULT_VIDEO_MODEL = "alibaba/wan-2.2-fast"  # 5 s silent clips, ~0.01 pollen per second
-DEFAULT_TTS_MODEL = "openai/tts-1"
-DEFAULT_MUSIC_MODEL = "google/lyria-3-clip-preview"  # flat-rate 30 s clip
+DEFAULT_IMAGE_MODEL = "black-forest-labs/flux.1-schnell"  # free tier
+DEFAULT_TTS_MODEL = "openai/tts-1"  # free tier
+DEFAULT_VIDEO_MODEL = "alibaba/wan-2.2-fast"  # paid, 5 s silent clips
+DEFAULT_MUSIC_MODEL = "google/lyria-3-clip-preview"  # paid, 30 s clip
 CLIP_SECONDS = 5
+IMAGE_PRICE = 0.002
+TTS_PRICE_PER_SCENE = 0.001  # rough upper bound for one sentence
 VIDEO_PRICE_PER_SECOND = 0.01
 MUSIC_PRICE = 0.04
-TTS_PRICE_PER_SCENE = 0.001  # rough upper bound for a one-sentence narration
+FPS = 24
 SIZES = {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (720, 720)}
 MAX_SCENES = 12
+INSTALL_HINT = ("Sign in once with the Pollinations CLI: `npm i -g @pollinations/cli` then "
+                "`polli auth login` (opens a browser; no key to copy).")
 
 
 class RenderError(Exception):
     pass
 
 
-def api_key():
-    key = os.environ.get("POLLINATIONS_API_KEY") or os.environ.get("POLLINATIONS_KEY")
-    if not key:
-        raise RenderError(
-            "No API key. Create a secret key (sk_...) at https://enter.pollinations.ai/keys "
-            "and export it as POLLINATIONS_API_KEY."
-        )
-    return key
+def polli_cmd():
+    if shutil.which("polli"):
+        return ["polli"]
+    if shutil.which("npx"):
+        return ["npx", "-y", "@pollinations/cli"]
+    raise RenderError("The Pollinations CLI is missing. Install Node.js, then run "
+                      "`npm i -g @pollinations/cli`. " + INSTALL_HINT)
 
 
-def fetch(path, params, kind, timeout=420, retries=2):
-    """GET a generation endpoint and return the raw bytes, validating the type."""
-    url = f"{BASE}{path}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key()}"})
+def explain_failure(kind, text):
+    low = text.lower()
+    tail = text.strip()[-300:]
+    if "401" in low or "not logged in" in low or "unauthorized" in low or "api key" in low:
+        return f"{kind}: not signed in. {INSTALL_HINT}"
+    if "402" in low or "balance" in low:
+        return (f"{kind}: this model needs paid balance (top up at "
+                f"https://enter.pollinations.ai/top-up) or use the default free slideshow mode. {tail}")
+    return f"{kind}: {tail}"
+
+
+def gen(kind, args, out_path, timeout=420, retries=2):
+    """Run `polli gen <kind> ...` and write the result to out_path atomically."""
+    tmp = os.path.join(os.path.dirname(out_path), "tmp_" + os.path.basename(out_path))
+    cmd = polli_cmd() + ["gen", *args, "--output", tmp]
     last = None
-    for attempt in range(retries + 1):
+    for _ in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read()
-            if data[:1] == b"{" or len(data) < 1000:
-                raise RenderError(f"{kind}: unexpected response: {data[:200]!r}")
-            if kind == "video" and b"ftyp" not in data[:64]:
-                raise RenderError("video: response is not an MP4 file")
-            return data
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")
-            try:
-                message = json.loads(body)["error"]["message"]
-            except Exception:
-                message = body[:200]
-            if e.code in (401, 402, 403, 400):  # not worth retrying
-                raise RenderError(f"{kind}: HTTP {e.code}: {message}")
-            last = RenderError(f"{kind}: HTTP {e.code}: {message}")
-        except (urllib.error.URLError, TimeoutError, RenderError) as e:
-            last = e if isinstance(e, RenderError) else RenderError(f"{kind}: {e}")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            last = RenderError(f"{kind}: timed out after {timeout}s")
+            continue
+        out = (proc.stderr or "") + (proc.stdout or "")
+        if proc.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 1000:
+            with open(tmp, "rb") as f:
+                if f.read(1) != b"{":
+                    os.replace(tmp, out_path)
+                    return out_path
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        last = RenderError(explain_failure(kind, out))
+        low = out.lower()
+        if any(s in low for s in ("401", "402", "balance", "not logged in", "unauthorized")):
+            break  # retrying cannot fix auth or balance
     raise last
 
 
@@ -90,20 +103,17 @@ def duration_of(path):
     return float(out.strip())
 
 
-def cache_path(workdir, kind, model, text, ext):
-    digest = hashlib.sha1(f"{model}|{text}".encode()).hexdigest()[:16]
+def cache_path(workdir, kind, key, text, ext):
+    digest = hashlib.sha1(f"{key}|{text}".encode()).hexdigest()[:16]
     return os.path.join(workdir, kind, f"{digest}.{ext}")
 
 
-def cached(workdir, kind, model, text, ext, producer):
-    """Return the cached file for this exact prompt, generating (and paying) only once."""
-    path = cache_path(workdir, kind, model, text, ext)
+def cached(workdir, kind, key, text, ext, producer):
+    """Return the cached file for this exact prompt, generating it only once."""
+    path = cache_path(workdir, kind, key, text, ext)
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        data = producer()
-        with open(path + ".part", "wb") as f:
-            f.write(data)
-        os.replace(path + ".part", path)
+        producer(path)
     return path
 
 
@@ -127,7 +137,7 @@ def load_storyboard(path):
 
 def visual_prompt(sb, scene):
     style = str(sb.get("style", "")).strip()
-    text = str(scene["visual"]).strip()
+    text = str(scene["visual"]).strip().lstrip("- ")
     return f"{text}. {style}" if style else text
 
 
@@ -139,23 +149,18 @@ def srt_time(t):
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
-def estimate(sb, use_music):
-    n = len(sb["scenes"])
-    video = n * CLIP_SECONDS * VIDEO_PRICE_PER_SECOND
-    tts = n * TTS_PRICE_PER_SCENE
-    music = MUSIC_PRICE if use_music else 0.0
-    return video, tts, music
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("storyboard")
     ap.add_argument("-o", "--output", default="video.mp4")
-    ap.add_argument("--workdir", default=".idea-to-video", help="cache for generated clips (re-runs are free)")
+    ap.add_argument("--mode", choices=["slideshow", "video"], default=None,
+                    help="slideshow (free, default) or video (paid video clips); overrides 'mode' in the storyboard")
+    ap.add_argument("--music", action="store_true", help="add background music from the storyboard's 'music' prompt (paid)")
+    ap.add_argument("--workdir", default=".idea-to-video", help="cache for generated media (re-runs are free)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and cost, spend nothing")
     ap.add_argument("--yes", action="store_true", help="confirm spending without asking")
-    ap.add_argument("--no-music", action="store_true")
     ap.add_argument("--burn-subs", action="store_true", help="burn subtitles into the picture")
+    ap.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL)
     ap.add_argument("--video-model", default=DEFAULT_VIDEO_MODEL)
     ap.add_argument("--tts-model", default=DEFAULT_TTS_MODEL)
     ap.add_argument("--music-model", default=DEFAULT_MUSIC_MODEL)
@@ -165,73 +170,97 @@ def main():
     try:
         sb = load_storyboard(args.storyboard)
         scenes = sb["scenes"]
-        music_prompt = "" if args.no_music else str(sb.get("music", "")).strip()
+        mode = args.mode or sb.get("mode") or "slideshow"
+        if mode not in ("slideshow", "video"):
+            raise RenderError("mode must be 'slideshow' or 'video'")
+        music_prompt = str(sb.get("music", "")).strip() if args.music else ""
+        if args.music and not music_prompt:
+            raise RenderError("--music needs a 'music' prompt in the storyboard")
         voice = args.voice or sb.get("voice") or "nova"
         width, height = SIZES[sb.get("aspect", "16:9")]
 
-        video_c, tts_c, music_c = estimate(sb, bool(music_prompt))
+        n = len(scenes)
+        visual_cost = n * (IMAGE_PRICE if mode == "slideshow" else CLIP_SECONDS * VIDEO_PRICE_PER_SECOND)
+        total = visual_cost + n * TTS_PRICE_PER_SCENE + (MUSIC_PRICE if music_prompt else 0.0)
+        paid = mode == "video" or bool(music_prompt)
         print(f"Title: {sb.get('title', '(untitled)')}")
-        print(f"{len(scenes)} scenes, {width}x{height}, voice '{voice}', "
+        print(f"{n} scenes, {width}x{height}, mode: {mode}, voice '{voice}', "
               f"music: {'yes' if music_prompt else 'no'}")
         for i, s in enumerate(scenes, 1):
             words = len(str(s["narration"]).split())
-            note = "  (long: the last frame will be held)" if words > 14 else ""
+            note = "  (long narration)" if words > 25 else ""
             print(f"  {i}. {s['visual'][:70]}  |  {words} words{note}")
-        print(f"Estimated cost: video {video_c:.3f} + speech ~{tts_c:.3f} + music {music_c:.3f} "
-              f"= ~{video_c + tts_c + music_c:.3f} pollen (new prompts only; cached clips are free)")
+        print(f"Estimated cost: ~{total:.3f} pollen (new prompts only; cached media is free). "
+              f"{'Needs paid balance.' if paid else 'Uses only free-tier models.'}")
         if args.dry_run:
             return 0
 
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             raise RenderError("ffmpeg and ffprobe must be installed and on PATH")
-        api_key()
-        if not args.yes:
-            if not sys.stdin.isatty():
-                raise RenderError("refusing to spend without confirmation: re-run with --yes")
+        polli_cmd()
+        if paid and not args.yes and not sys.stdin.isatty():
+            raise RenderError("refusing to spend paid balance without confirmation: re-run with --yes")
+        if not args.yes and sys.stdin.isatty():
             if input("Generate now? [y/N] ").strip().lower() != "y":
                 print("Cancelled.")
                 return 1
+        elif not args.yes:
+            raise RenderError("refusing to run without confirmation: re-run with --yes")
 
         wd = args.workdir
         os.makedirs(wd, exist_ok=True)
 
-        def make_video(scene):
+        def make_visual(scene):
             prompt = visual_prompt(sb, scene)
-            return cached(wd, "clips", args.video_model, prompt, "mp4", lambda: fetch(
-                f"/video/{urllib.parse.quote(prompt, safe='')}",
-                {"model": args.video_model, "duration": CLIP_SECONDS}, "video"))
+            if mode == "video":
+                return cached(wd, "clips", args.video_model, prompt, "mp4", lambda out: gen(
+                    "video", ["video", prompt, "--model", args.video_model,
+                              "--duration", str(CLIP_SECONDS)], out))
+            key = f"{args.image_model}|{width}x{height}"
+            return cached(wd, "images", key, prompt, "jpg", lambda out: gen(
+                "image", ["image", prompt, "--model", args.image_model,
+                          "--width", str(width), "--height", str(height)], out, timeout=180))
 
         def make_speech(scene):
-            text = str(scene["narration"]).strip()
-            return cached(wd, "speech", f"{args.tts_model}|{voice}", text, "mp3", lambda: fetch(
-                f"/audio/{urllib.parse.quote(text, safe='')}",
-                {"model": args.tts_model, "voice": voice}, "speech", timeout=120))
+            text = str(scene["narration"]).strip().lstrip("- ")
+            return cached(wd, "speech", f"{args.tts_model}|{voice}", text, "mp3", lambda out: gen(
+                "speech", ["audio", text, "--model", args.tts_model, "--voice", voice], out, timeout=120))
 
-        print("Generating clips and narration (about 30 s per clip, in parallel)...")
+        print("Generating media (in parallel)...")
         with ThreadPoolExecutor(max_workers=3) as pool:
-            video_jobs = [pool.submit(make_video, s) for s in scenes]
+            visual_jobs = [pool.submit(make_visual, s) for s in scenes]
             speech_jobs = [pool.submit(make_speech, s) for s in scenes]
             music_job = None
             if music_prompt:
                 music_job = pool.submit(lambda: cached(
-                    wd, "music", args.music_model, music_prompt, "mp3", lambda: fetch(
-                        f"/audio/{urllib.parse.quote(music_prompt, safe='')}",
-                        {"model": args.music_model}, "music", timeout=300)))
-            clips = [j.result() for j in video_jobs]
+                    wd, "music", args.music_model, music_prompt, "mp3", lambda out: gen(
+                        "music", ["audio", music_prompt, "--model", args.music_model], out, timeout=300)))
+            visuals = [j.result() for j in visual_jobs]
             speeches = [j.result() for j in speech_jobs]
             music = music_job.result() if music_job else None
 
-        # One finished scene = picture + narration, padded so speech never gets cut off.
+        # One finished scene = picture + narration, long enough that speech is never cut off.
         scene_files, cues, t = [], [], 0.0
-        for i, (clip, speech, scene) in enumerate(zip(clips, speeches, scenes), 1):
+        for i, (visual, speech, scene) in enumerate(zip(visuals, speeches, scenes), 1):
             narr = duration_of(speech)
-            length = max(CLIP_SECONDS, narr + 0.5)
-            hold = max(0.0, length - CLIP_SECONDS)
             out = os.path.join(wd, f"scene_{i:02}.mp4")
-            vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-                  f"crop={width}:{height},fps=24,setsar=1,"
-                  f"tpad=stop_mode=clone:stop_duration={hold:.3f},format=yuv420p")
-            run(["ffmpeg", "-y", "-v", "error", "-i", clip, "-i", speech,
+            if mode == "video":
+                length = max(CLIP_SECONDS, narr + 0.5)
+                hold = max(0.0, length - CLIP_SECONDS)
+                vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                      f"crop={width}:{height},fps={FPS},setsar=1,"
+                      f"tpad=stop_mode=clone:stop_duration={hold:.3f},format=yuv420p")
+                src = ["-i", visual]
+            else:
+                length = max(3.5, narr + 0.6)
+                frames = max(1, math.ceil(length * FPS))
+                zoom = (f"1+0.12*on/{frames}" if i % 2 else f"1.12-0.12*on/{frames}")
+                vf = (f"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,"
+                      f"crop={width * 2}:{height * 2},"
+                      f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                      f"d={frames}:s={width}x{height}:fps={FPS},setsar=1,format=yuv420p")
+                src = ["-i", visual]
+            run(["ffmpeg", "-y", "-v", "error", *src, "-i", speech,
                  "-filter_complex", f"[0:v]{vf}[v];[1:a]aresample=44100,apad=whole_dur={length:.3f}[a]",
                  "-map", "[v]", "-map", "[a]", "-t", f"{length:.3f}",
                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
@@ -249,8 +278,8 @@ def main():
 
         srt = os.path.splitext(args.output)[0] + ".srt"
         with open(srt, "w", encoding="utf-8") as f:
-            for n, (a, b, text) in enumerate(cues, 1):
-                f.write(f"{n}\n{srt_time(a)} --> {srt_time(b)}\n{text}\n\n")
+            for k, (a, b, text) in enumerate(cues, 1):
+                f.write(f"{k}\n{srt_time(a)} --> {srt_time(b)}\n{text}\n\n")
 
         final_cmd = ["ffmpeg", "-y", "-v", "error", "-i", "joined.mp4"]
         vfilter = []
