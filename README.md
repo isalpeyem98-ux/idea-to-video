@@ -1,5 +1,7 @@
 # idea-to-video
 
+[![Made with pollinations.ai](https://raw.githubusercontent.com/pollinations/pollinations/main/packages/ui/src/brand/badge-made-with.svg)](https://pollinations.ai/?ref=badge)
+
 An [Agent Skill](https://agentskills.io) that turns a one-line idea into a short,
 narrated video with music and subtitles, using [Pollinations](https://pollinations.ai)
 text-to-video, text-to-speech and music models.
